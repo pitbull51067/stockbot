@@ -1,0 +1,39 @@
+name: stockbot
+on:
+  schedule:
+    - cron: "30 12 * * 1-5"   # ~7:30-8:30am US Eastern on weekdays, before the market opens
+  workflow_dispatch:
+    inputs:
+      force_weekly:
+        description: "Post the weekly report now"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: stockbot
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run bot
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: python -m stockbot.main ${{ inputs.force_weekly && '--weekly' || '' }}
+      - name: Save bot memory (predictions + frozen stock list)
+        run: |
+          git config user.name "stockbot"
+          git config user.email "stockbot@users.noreply.github.com"
+          git add data/stockbot.db data/universe.json
+          git diff --cached --quiet || git commit -m "bot state $(date -u +%F)"
+          git push
