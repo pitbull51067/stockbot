@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-SECRET_KEYS = ("DISCORD_WEBHOOK_URL", "FINNHUB_API_KEY", "SEC_USER_AGENT")
+SECRET_KEYS = ("DISCORD_WEBHOOK_URL", "DISCORD_STATUS_WEBHOOK_URL", "FINNHUB_API_KEY", "SEC_USER_AGENT")
 
 
 def load(path=None):

@@ -250,18 +250,25 @@ def build(cfg, diagnostics=None):
 
     latest_members = snapshots[-1][1]
     difference = latest_members.symmetric_difference(set(sp500))
-    if difference:
+    year, week, _ = dt.date.today().isocalendar()
+    week_key = f"{year}-W{week:02d}"
+    # a large gap is always reported; a small, expected one only once a week
+    if difference and (len(difference) > 40 or snap.get("mismatch_warned_week") != week_key):
         diagnostics.append(
             f"Historical membership feed and current Wikipedia list differ by {len(difference)} symbols; "
             f"examples: {', '.join(sorted(difference)[:8])}. Live membership uses Wikipedia; past dates use the feed."
         )
+        snap["mismatch_warned_week"] = week_key
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        snap_path.write_text(json.dumps(snap, indent=1), encoding="utf-8")
     return {
         "sp500": sp500,
         "extras": extras,
         "screened": screened,
         "all": all_current,
         "price_tickers": price_tickers,
-        "sectors": {normalize_symbol(k): v for k, v in sectors.items()},
+        # main.py and features.py need the benchmark ETF ("XLF"), not the sector name ("Financials")
+        "sectors": {normalize_symbol(k): SECTOR_ETFS[v] for k, v in sectors.items() if v in SECTOR_ETFS},
         "membership_snapshots": snapshots,
         "membership_path": str(history_path),
     }

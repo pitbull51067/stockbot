@@ -27,9 +27,10 @@ On first run, Stockbot downloads `sp500_components_history.csv` from [thuningxu/
    - `DISCORD_WEBHOOK_URL` — required for Discord posts.
    - `SEC_USER_AGENT` — required for SEC EDGAR requests, for example `stockbot Patrick you@example.com`.
    - `FINNHUB_API_KEY` — optional; Yahoo Finance RSS remains the default headline source.
+   - `DISCORD_STATUS_WEBHOOK_URL` — optional; where the one-line status of each non-Monday run goes. Without it, it goes to `DISCORD_WEBHOOK_URL`.
 3. In **Settings → Actions → General → Workflow permissions**, select **Read and write permissions** so the workflow can commit the database and membership cache.
 4. Run **Actions → stockbot → Run workflow**. Tick **Post the weekly report now** to test a report immediately.
-5. The scheduled job runs at 12:30 UTC on weekdays (7:30 a.m. EST / 8:30 a.m. EDT). It posts the weekly outlook on Mondays.
+5. The scheduled job runs at 22:40 UTC on weekdays (5:40 p.m. EST / 6:40 p.m. EDT), after the market closes. It posts the weekly outlook on Monday evenings and a one-line status on other weekdays.
 
 The workflow no longer reads Reddit credentials. Delete `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` from repository Actions secrets. If those credentials were ever published or exposed, revoke them in Reddit as well.
 

@@ -49,6 +49,17 @@ def _benchmark_for(ticker, sectors, available_columns):
     return candidate if candidate in available_columns else "SPY"
 
 
+def status_line(run_date, as_of, stock_count, warnings):
+    """One line that says whether the daily run was fine."""
+    warnings = [" ".join(str(w).split()) for w in warnings]
+    count = f"{len(warnings)} warning{'' if len(warnings) == 1 else 's'}"
+    if warnings:
+        count += ": " + "; ".join(warnings)
+    line = (f"{'⚠️' if warnings else '✅'} Ran {run_date:%a %b} {run_date.day} · prices as of {as_of:%b} {as_of.day} "
+            f"· {stock_count} stocks · {count}")
+    return line if len(line) <= 1900 else line[:1899] + "…"
+
+
 def run(cfg, force_weekly=False, post=True):
     started = time.time()
     health = []
@@ -69,6 +80,7 @@ def run(cfg, force_weekly=False, post=True):
         period=f"{cfg['history_years']}y",
         min_latest_coverage=float(cfg["prices"]["min_latest_price_coverage"]),
         required_tickers=current_tickers,
+        extra_refresh=universe.ALL_SECTOR_ETFS,
     )
     close = prices["close"]
     price_meta = prices["meta"]
@@ -295,14 +307,17 @@ def run(cfg, force_weekly=False, post=True):
         print("Weekly report already sent for this week; no duplicate paper-account transaction was made.")
     else:
         print("Not a Monday report run; this scan and its model holdout score were saved.")
-        if health:
-            warning_message = "⚠️ **Stockbot daily data/source warnings**\n" + "\n".join(
-                f"• {item}" for item in health[:20]
-            )
-            if post:
-                discord.post(cfg["secrets"].get("DISCORD_WEBHOOK_URL", ""), warning_message)
-            else:
-                print(warning_message)
+
+    if now_et.weekday() != 0:
+        line = status_line(local_date, as_of, len(predictions), health)
+        if post:
+            hook = cfg["secrets"].get("DISCORD_STATUS_WEBHOOK_URL") or cfg["secrets"].get("DISCORD_WEBHOOK_URL", "")
+            try:
+                discord.post(hook, line)
+            except Exception as exc:   # the run itself worked, so don't lose its saved state over this
+                print(f"Could not post the status line: {type(exc).__name__}")
+        else:
+            print(line)
 
     print(f"done in {time.time() - started:.0f}s")
     return {"as_of": as_of.date().isoformat(), "predictions": len(predictions), "health": health}

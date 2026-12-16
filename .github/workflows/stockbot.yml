@@ -1,7 +1,7 @@
 name: stockbot
 on:
   schedule:
-    - cron: "30 12 * * 1-5" # 12:30 UTC = 7:30 a.m. EST / 8:30 a.m. EDT
+    - cron: "40 22 * * 1-5" # 22:40 UTC, after the close = 5:40 p.m. EST / 6:40 p.m. EDT
   workflow_dispatch:
     inputs:
       force_weekly:
@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
@@ -29,6 +29,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_STATUS_WEBHOOK_URL: ${{ secrets.DISCORD_STATUS_WEBHOOK_URL }}
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
         run: python -m stockbot.main ${{ inputs.force_weekly && '--weekly' || '' }}

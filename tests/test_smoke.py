@@ -154,7 +154,7 @@ fresh = price_module.download(
 )
 assert fresh["meta"]["expected_session"] == "2026-12-15"
 assert fresh["meta"]["current_ticker_coverage"] == 1.0
-FakeYahoo.frame = yahoo_frame(pd.to_datetime(["2026-12-14"]))
+FakeYahoo.frame = yahoo_frame(pd.to_datetime(["2026-12-11"]))   # two sessions behind 12-15
 try:
     price_module.download(
         ["AAA", "SPY"], min_rows=1, min_latest_coverage=1.0,

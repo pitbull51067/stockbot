@@ -177,7 +177,7 @@ def weekly_message(week_of, as_of, horizon, picks, watch, feats_latest, recent_m
         output.append("**Paper account:** begins with $1,000 at the first weekly portfolio update; compared with $1,000 in SPY.")
 
     health_lines = [
-        f"Price health: {fresh_count}/{current_count} current tickers have a close dated {price_meta.get('expected_session', as_of)} "
+        f"Price health: {fresh_count}/{current_count} current tickers have a close dated {price_meta.get('session_used', as_of)} "
         f"({coverage:.0%} coverage); report data as of {price_meta.get('latest_price_date', as_of)}.",
         "Historical S&P 500 membership: dated point-in-time snapshots are used for historical rank labels and backtests.",
     ]
