@@ -1,22 +1,36 @@
-"""Remembers every prediction, checks how it turned out, and lets the bot judge itself."""
+"""Persist predictions, walk-forward scores, and realized performance."""
 import datetime as dt
+import json
 
 import numpy as np
 import pandas as pd
 
 
 def save_predictions(conn, run_date, rows):
-    for r in rows:
+    sql = (
+        "INSERT OR IGNORE INTO predictions(run_date,ticker,horizon,entry_price,exp_excess,p_beat,q10,q90,exp_long,"
+        "verdict,is_pick,news_tone,patterns,rank_pct,rank_long_pct,benchmark_ticker) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    )
+    for row in rows:
+        conn.execute(sql, (
+            run_date, row["ticker"], row["horizon"], row["entry_price"], None,
+            row["p_beat"], row["q10"], row["q90"], None, row["verdict"],
+            int(row.get("is_pick", 0)), row.get("news_tone"), row.get("patterns"),
+            row.get("rank_pct"), row.get("rank_long_pct"), row.get("benchmark_ticker", "SPY"),
+        ))
+        # A same-day rerun may be upgrading an unresolved legacy five-day signal to
+        # the new 20-day definition. Refresh its label and inputs in place, while
+        # leaving already-resolved historical observations untouched.
         conn.execute(
-            "INSERT OR IGNORE INTO predictions(run_date,ticker,horizon,entry_price,exp_excess,p_beat,q10,q90,exp_long,"
-            "verdict,is_pick,news_tone,patterns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (run_date, r["ticker"], r["horizon"], r["entry_price"], r["exp_excess"], r["p_beat"], r["q10"],
-             r["q90"], r.get("exp_long"), r["verdict"], int(r.get("is_pick", 0)), r.get("news_tone"),
-             r.get("patterns")))
-        conn.execute("UPDATE predictions SET verdict=?, is_pick=MAX(is_pick,?), news_tone=?, patterns=?, exp_excess=? "
-                     "WHERE run_date=? AND ticker=? AND resolved=0",
-                     (r["verdict"], int(r.get("is_pick", 0)), r.get("news_tone"), r.get("patterns"),
-                      r["exp_excess"], run_date, r["ticker"]))
+            "UPDATE predictions SET horizon=?, entry_price=?, exp_excess=NULL, p_beat=?, q10=?, q90=?, "
+            "exp_long=NULL, verdict=?, is_pick=MAX(is_pick,?), news_tone=?, patterns=?, rank_pct=?, "
+            "rank_long_pct=?, benchmark_ticker=? WHERE run_date=? AND ticker=? AND resolved=0",
+            (row["horizon"], row["entry_price"], row["p_beat"], row["q10"], row["q90"],
+             row["verdict"], int(row.get("is_pick", 0)), row.get("news_tone"), row.get("patterns"),
+             row.get("rank_pct"), row.get("rank_long_pct"), row.get("benchmark_ticker", "SPY"),
+             run_date, row["ticker"]),
+        )
     conn.commit()
 
 
@@ -25,67 +39,105 @@ def save_patterns(conn, asof, table):
         return
     conn.execute("DELETE FROM patterns WHERE asof=?", (asof,))
     conn.executemany(
-        "INSERT OR REPLACE INTO patterns(asof,source,kind,tone,horizon,n,n_eff,mean,shrunk,hit,t,replicates,validated)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [(asof, r.source, r.kind, r.tone, int(r.horizon), int(r.n), int(r.n_eff), r.mean, r.shrunk, r.hit, r.t,
-          int(r.replicates), int(r.validated)) for r in table.itertuples()])
+        "INSERT OR REPLACE INTO patterns(asof,source,kind,tone,horizon,n,n_eff,mean,shrunk,hit,t,replicates,validated) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [(asof, r.source, r.kind, r.tone, int(r.horizon), int(r.n), int(r.n_eff), r.mean, r.shrunk,
+          r.hit, r.t, int(r.replicates), int(r.validated)) for r in table.itertuples()],
+    )
     conn.commit()
 
 
-def resolve(conn, close, spy, horizon):
-    """Fill in actual results for predictions that are now `horizon` trading days old."""
-    rows = conn.execute("SELECT run_date,ticker,entry_price FROM predictions WHERE resolved=0").fetchall()
-    idx, done = close.index, 0
-    for r in rows:
-        if r["ticker"] not in close.columns:
+def resolve(conn, close, spy=None, horizon=None):
+    """Resolve predictions after their configured number of trading sessions."""
+    rows = conn.execute(
+        "SELECT run_date,ticker,entry_price,horizon,benchmark_ticker FROM predictions WHERE resolved=0"
+    ).fetchall()
+    index, done = close.index, 0
+    for row in rows:
+        ticker = row["ticker"]
+        benchmark = row["benchmark_ticker"] or "SPY"
+        steps = int(row["horizon"] or horizon or 20)
+        if ticker not in close.columns:
             continue
-        pos = idx.get_indexer([pd.Timestamp(r["run_date"])])[0]
-        if pos < 0 or pos + horizon >= len(idx):
+        if benchmark not in close.columns:
+            benchmark = "SPY" if "SPY" in close.columns else (spy.name if spy is not None else None)
+        if benchmark is None or benchmark not in close.columns:
             continue
-        exit_px = close[r["ticker"]].iloc[pos + horizon]
-        if not np.isfinite(exit_px) or not r["entry_price"]:
+        position = index.get_indexer([pd.Timestamp(row["run_date"])])[0]
+        if position < 0 or position + steps >= len(index):
             continue
-        bench = float(spy.iloc[pos + horizon] / spy.iloc[pos] - 1)
-        conn.execute("UPDATE predictions SET resolved=1, exit_date=?, actual_return=?, bench_return=? "
-                     "WHERE run_date=? AND ticker=?",
-                     (idx[pos + horizon].date().isoformat(), float(exit_px / r["entry_price"] - 1), bench,
-                      r["run_date"], r["ticker"]))
+        entry = close[ticker].iloc[position]
+        exit_price = close[ticker].iloc[position + steps]
+        bench_entry = close[benchmark].iloc[position]
+        bench_exit = close[benchmark].iloc[position + steps]
+        if not all(np.isfinite(x) for x in (entry, exit_price, bench_entry, bench_exit)) or entry == 0 or bench_entry == 0:
+            continue
+        actual_return = float(exit_price / entry - 1)
+        benchmark_return = float(bench_exit / bench_entry - 1)
+        conn.execute(
+            "UPDATE predictions SET resolved=1,exit_date=?,actual_return=?,bench_return=? WHERE run_date=? AND ticker=?",
+            (index[position + steps].date().isoformat(), actual_return, benchmark_return, row["run_date"], ticker),
+        )
         done += 1
     conn.commit()
     return done
 
 
-def scoreboard(conn, weeks=12):
+def scoreboard(conn, weeks=26):
     since = (dt.date.today() - dt.timedelta(weeks=weeks)).isoformat()
-    rows = conn.execute("SELECT * FROM predictions WHERE is_pick=1 AND resolved=1 AND run_date>=?", (since,)).fetchall()
+    rows = conn.execute(
+        "SELECT * FROM predictions WHERE is_pick=1 AND resolved=1 AND horizon=20 AND run_date>=?", (since,)
+    ).fetchall()
     if not rows:
         return None
-    df = pd.DataFrame([dict(r) for r in rows])
-    ex = df.actual_return - df.bench_return
-    return {"n": len(df), "beat_rate": float((ex > 0).mean()), "gain_rate": float((df.actual_return > 0).mean()),
-            "avg_return": float(df.actual_return.mean()), "avg_excess": float(ex.mean()),
-            "avg_pred_excess": float(df.exp_excess.mean()), "avg_p_beat": float(df.p_beat.mean()),
-            "best": float(df.actual_return.max()), "worst": float(df.actual_return.min())}
+    frame = pd.DataFrame([dict(row) for row in rows])
+    excess = frame.actual_return - frame.bench_return
+    return {
+        "n": len(frame),
+        "beat_rate": float((excess > 0).mean()),
+        "gain_rate": float((frame.actual_return > 0).mean()),
+        "avg_return": float(frame.actual_return.mean()),
+        "avg_excess": float(excess.mean()),
+        "avg_rank": float(frame.rank_pct.mean()) if "rank_pct" in frame else None,
+        "best": float(frame.actual_return.max()),
+        "worst": float(frame.actual_return.min()),
+    }
 
 
 def calibration_table(conn, min_n=100):
-    """Does 'X% chance to beat the market' come true X% of the time? Uses ALL logged predictions."""
-    rows = conn.execute("SELECT p_beat, actual_return, bench_return FROM predictions WHERE resolved=1").fetchall()
+    rows = conn.execute(
+        "SELECT p_beat,actual_return,bench_return FROM predictions WHERE resolved=1 AND horizon=20"
+    ).fetchall()
     if len(rows) < min_n:
         return None
-    df = pd.DataFrame([dict(r) for r in rows])
-    df["beat"] = (df.actual_return - df.bench_return) > 0
-    df["bin"] = pd.cut(df.p_beat, [0, 0.5, 0.53, 0.56, 1.0], labels=["<50%", "50-53%", "53-56%", ">56%"])
-    return df.groupby("bin", observed=True).agg(n=("beat", "size"), predicted=("p_beat", "mean"),
-                                                 actual=("beat", "mean"))
+    frame = pd.DataFrame([dict(row) for row in rows])
+    frame["beat"] = (frame.actual_return - frame.bench_return) > 0
+    frame["bin"] = pd.cut(frame.p_beat, [0, 0.5, 0.53, 0.56, 1.0],
+                          labels=["<50%", "50-53%", "53-56%", ">56%"])
+    return frame.groupby("bin", observed=True).agg(n=("beat", "size"), predicted=("p_beat", "mean"), actual=("beat", "mean"))
 
 
-def calibration_factor(conn, cfg):
-    """If past picks under-delivered vs what the model promised, shrink future expectations further."""
-    rows = conn.execute("SELECT exp_excess, actual_return, bench_return FROM predictions WHERE is_pick=1 AND "
-                        "resolved=1 ORDER BY run_date DESC LIMIT 60").fetchall()
-    if len(rows) < cfg["model"]["recalibrate_min_resolved"]:
-        return 1.0
-    pred = np.mean([r["exp_excess"] for r in rows])
-    act = np.mean([r["actual_return"] - r["bench_return"] for r in rows])
-    return 1.0 if pred <= 0 else float(np.clip(act / pred, 0.1, 1.0))
+def save_model_run(conn, run_at, as_of, horizon, info, price_health, backtest_result=None):
+    """Upsert one score record per scan (weekly backtests fill in its final fields)."""
+    values = (
+        as_of, int(horizon), info.get("holdout_corr"), info.get("rank_slope"),
+        info.get("n_train"), info.get("n_features"),
+        json.dumps(backtest_result, default=str) if backtest_result is not None else None,
+        json.dumps(price_health, default=str),
+    )
+    existing = conn.execute(
+        "SELECT id FROM model_runs WHERE run_at=? ORDER BY id DESC LIMIT 1", (run_at,)
+    ).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE model_runs SET as_of=?,horizon=?,holdout_corr=?,rank_slope=?,n_train=?,n_features=?,"
+            "backtest_json=?,price_health_json=? WHERE id=?",
+            values + (existing["id"],),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO model_runs(run_at,as_of,horizon,holdout_corr,rank_slope,n_train,n_features,backtest_json,price_health_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (run_at,) + values,
+        )
+    conn.commit()

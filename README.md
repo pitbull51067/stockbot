@@ -1,76 +1,66 @@
-# Weekly Stock Outlook Bot (free)
+# Weekly Stock Outlook Bot
 
-Every weekday morning it checks ~600 stocks, learns from prices, volume, **SEC filings, news headlines and Reddit**,
-and logs predictions. **Every Monday it posts to Discord** which stocks look best for the next 5 trading days
-(relative to the market), with expected %, chance to beat the market, bad-week/good-week range, a longer 20-day
-view, the reasons, and any learned news patterns that are active. It grades its own past picks and shows the scoreboard.
+A research bot that scans the current S&P 500, a frozen list of active mid/small caps, and a few configured extras. It runs on weekdays and posts a ranked outlook to Discord each Monday.
 
-**Research tool, not financial advice. It will be wrong often. Never risk money you can't afford to lose.**
+The primary forecast is a **20-trading-day cross-sectional ranking**, not a promised percentage return. Stocks are ranked on expected performance relative to their sector ETF when a sector mapping is available; otherwise SPY is the fallback. The model also estimates the probability of beating that benchmark and a 10th/90th-percentile risk range.
 
-## What it scans
-- S&P 500 (auto-refreshed from Wikipedia)
-- Your extras in `config.yaml` (currently IBIT, SOFI, IREN). Verify tickers on finance.yahoo.com.
-- A **frozen** list of ~60 lesser-known, frequently traded mid/small caps (S&P 400/600) chosen by a screener on the
-  first run (price >= $5, high average dollar volume). Stays fixed for 90 days.
+**Research tool, not investment advice. Model ranks are uncertain. Never risk money you cannot afford to lose.**
 
-## The pattern finder (news -> price reactions)
-- **History from day one:** SEC EDGAR is free and has years of dated company events (earnings releases, executive
-  changes, offerings, impairments, bankruptcy/delisting notices...). The first run downloads ~3 years of them.
-- **Headlines** (Yahoo RSS, optional Finnhub) are logged daily, classified by type (upgrade, downgrade, lawsuit,
-  earnings, guidance, M&A...), scored for tone, and checked for whether they are really about that company.
-- For every event type the bot measures what stocks did afterward vs the market at **1, 5, 20 and 60 trading days**.
-  A pattern is only called *validated* if it is statistically strong AND points the same way in both the older and
-  newer halves of history. (With many event types, some "patterns" are flukes; this filters most of them.)
-- Event features also go into the machine-learning model, so it learns reactions itself.
-- If a validated negative pattern is active for a stock that looks good otherwise, it is held back to **Watch**.
+## Changes in this version
 
-## How a pick is made
-1. Models learn from 3 years of daily data: momentum, volatility, RSI, relative volume, dollar volume,
-   big-move-on-heavy-volume vs thin-volume, market-relative strength, plus the event features above.
-2. They predict return **relative to the market** (so "everything bounces after a dip" cannot fool it), a bad-week
-   (10th percentile) and good-week (90th), the chance of beating the market, and a rough 20-day view.
-3. **Overconfidence check:** the last ~150 days are held out. The model's predictions are scaled by how well it
-   actually did there. If it has no real skill, predictions shrink toward zero and the bot says "sit out".
-4. **Invest** only if: chance to beat market >= 53%, expected >= +0.4% vs market, bad-week no worse than -8%,
-   news not clearly negative, and no strong negative pattern active. Otherwise Watch/Skip.
-5. Every pick is saved; a week later the bot records the result and reports hit rate, return vs market, and whether
-   its stated chances came true. If picks under-deliver, it shrinks its own expectations further.
+- Historical S&P 500 membership is reconstructed by date for training labels and walk-forward tests. The bot does not use today's S&P 500 list as the historical universe.
+- Sector ETF comparisons use XLB, XLC, XLE, XLF, XLI, XLK, XLP, XLRE, XLU, XLV and XLY when current GICS sector data is available. If an older/delisted ticker has no sector mapping, SPY is used. The current sector map is not a complete historical point-in-time sector classification, so sector changes over time can affect historical comparisons.
+- The model predicts rank percentiles for 20 and 60 trading days. Its rank score is shrunk toward neutral when the newest holdout period shows little ranking skill.
+- Backtests are expanding-window walk-forward tests across several chronological periods rather than one short holdout window. Each weekly backtest observation uses that week's last completed close, matching the price data available to the Monday report. The weekly 20-day outcomes overlap, so the reported checks are not independent statistical observations.
+- Price data must include the most recent fully completed NYSE session. A stale SPY close or inadequate current-universe price coverage stops the run and sends a Discord failure alert. Partial Yahoo download failures, stale tickers/sector ETFs, and SEC/news-source errors are also surfaced as Discord health warnings on scan days. Reddit has been removed.
+- A paper account starts with $1,000 and is compared with $1,000 invested in SPY on the same date. It uses up to five equal 20%-of-equity slots; unused slots remain cash. Existing holdings remain while they stay among the qualified top picks; positions are sold when they leave the list and a fresh close is available. If a sale price is missing, liquidation is deferred rather than using a stale mark. When there are no qualified picks, the account otherwise moves to cash.
+- Each scan's holdout score and data-health record is written to `model_runs` in SQLite. Give the paper tracker at least 2–3 months before judging it; individual weekly 20-day outcomes overlap and should not be treated as independent evidence.
 
-## Setup A: GitHub Actions (runs in the cloud, PC can be off)
-1. Create a GitHub repo (private recommended, since the bot commits its predictions into the repo).
-2. Upload everything. The scheduler file must be at `.github/workflows/stockbot.yml`
-   (use "Add file -> Create new file" and type that path, then paste the contents).
-3. Settings -> Secrets and variables -> Actions -> add secrets:
-   - `DISCORD_WEBHOOK_URL` (required)
-   - `SEC_USER_AGENT` (required, e.g. `stockbot yourname you@email.com`; SEC asks for a contact. Kept out of the files)
-   - `FINNHUB_API_KEY` (optional, free at finnhub.io)
-   - `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` (optional, free "script" app at reddit.com/prefs/apps)
-4. Settings -> Actions -> General -> Workflow permissions -> **Read and write**.
-5. Actions tab -> **stockbot** -> Run workflow -> tick "Post the weekly report now".
-   The first run is the longest (SEC history download); later runs are much faster.
-It then runs every weekday ~8am Eastern and posts on Mondays.
+## Historical S&P membership data
 
-## Setup B: your own Windows PC
-```
+On first run, Stockbot downloads `sp500_components_history.csv` from [thuningxu/sp500nq100](https://github.com/thuningxu/sp500nq100) and caches it as `data/sp500_membership.csv`. The upstream file provides dated full-member snapshots beginning in 1996. Its README says the S&P series uses a curated historical base through 2026-01-14, then applies dated Wikipedia component changes forward and checks the reconstructed current list against the current components table. It is a community-maintained reconstruction, not a direct official S&P data feed; review the upstream repository and its reuse terms before redistributing the data. The bot keeps the cache in the repo so later scheduled runs do not depend on a fresh download. Historical symbols that Yahoo Finance no longer serves may still be absent from the price panel, and historical sector metadata for removed firms is incomplete; missing sector mappings fall back to SPY.
+
+## Setup A: GitHub Actions
+
+1. Keep the repository public or private according to your privacy preference. Public repositories expose code, prediction history, and committed database state to everyone.
+2. In **Settings → Secrets and variables → Actions**, configure:
+   - `DISCORD_WEBHOOK_URL` — required for Discord posts.
+   - `SEC_USER_AGENT` — required for SEC EDGAR requests, for example `stockbot Patrick you@example.com`.
+   - `FINNHUB_API_KEY` — optional; Yahoo Finance RSS remains the default headline source.
+3. In **Settings → Actions → General → Workflow permissions**, select **Read and write permissions** so the workflow can commit the database and membership cache.
+4. Run **Actions → stockbot → Run workflow**. Tick **Post the weekly report now** to test a report immediately.
+5. The scheduled job runs at 12:30 UTC on weekdays (7:30 a.m. EST / 8:30 a.m. EDT). It posts the weekly outlook on Mondays.
+
+The workflow no longer reads Reddit credentials. Delete `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` from repository Actions secrets. If those credentials were ever published or exposed, revoke them in Reddit as well.
+
+Standard GitHub-hosted runners in public repositories do not use the account's included Actions minutes. Private repositories use the included compute allowance for the account plan, with additional usage potentially billed. Check the current Actions billing page before switching visibility: <https://docs.github.com/en/billing/concepts/product-billing/github-actions>.
+
+## Setup B: local Windows/macOS/Linux
+
+```bash
 python -m pip install -r requirements.txt
-python -m stockbot.main --weekly --no-post        (prints the report; no Discord)
+python tests/test_smoke.py
 ```
-Set `DISCORD_WEBHOOK_URL` and `SEC_USER_AGENT` as environment variables (or put your email in `config.yaml`).
-Schedule it with Task Scheduler (see chat instructions). The PC must be on at that time.
 
-Self-test (no internet needed): `python tests/test_smoke.py`
+For a live local scan that does not post to Discord, use `python -m stockbot.main --no-post`. This still downloads live sources and writes to SQLite; it is not a dry run. Add `--weekly` only when you intentionally want to create/update the weekly paper-account record. Set `DISCORD_WEBHOOK_URL`, `SEC_USER_AGENT`, and optionally `FINNHUB_API_KEY` as environment variables. The historical membership file will be downloaded on first run if it is not already in `data/`.
 
-## Honest limits
-- Free data: Yahoo is unofficial and can rate-limit or break. No real-time trades or options flow; "were many people
-  trading" is estimated from relative volume and dollar volume.
-- Filing/headline dates have no reliable time of day, so reactions are measured from the close of the event day.
-- Reddit and logged-headline history start the day you start it, so those features only matter after a few months.
-- The live scoreboard needs weeks-to-months before it means much. A 12-week backtest is noisy; a good one can be luck.
-- "Week" = 5 trading days from Friday's close, but you buy at Monday's open, which can differ.
-- Free-text headline sentiment (VADER) is crude. Relevance and type are keyword-based.
+## Self-test
 
-## Files
-`config.yaml` settings/thresholds - `stockbot/main.py` orchestration - `universe.py` stock lists - `prices.py` data -
-`features.py` signals - `events.py` SEC filings + headline classification + event features - `patterns.py` the pattern
-finder - `model.py` models, overconfidence check, backtest - `news.py`, `social.py`, `sentiment.py` text signals -
-`tracker.py` memory, scoreboard, calibration - `report.py`/`discord.py` output - `.github/workflows/stockbot.yml`.
+```bash
+python tests/test_smoke.py
+```
+
+The smoke test uses synthetic prices and synthetic point-in-time membership; it does not download market data or send Discord messages.
+
+## Main files
+
+- `config.yaml` — forecast horizon, thresholds, data paths, paper-account settings.
+- `stockbot/main.py` — orchestration and failure alerts.
+- `stockbot/universe.py` — current universe, historical S&P snapshots, sector lookup.
+- `stockbot/prices.py` — Yahoo price downloads and latest-session validation.
+- `stockbot/features.py` — technical features and point-in-time sector-relative labels.
+- `stockbot/model.py` — rank models, held-out skill check and walk-forward tests.
+- `stockbot/tracker.py` / `stockbot/db.py` — prediction grading and model-run history.
+- `stockbot/portfolio.py` — $1,000 paper account and SPY comparison.
+- `stockbot/events.py` / `stockbot/news.py` / `stockbot/patterns.py` — SEC filings, headlines and learned event patterns.
+- `.github/workflows/stockbot.yml` — weekday schedule and persisted state.

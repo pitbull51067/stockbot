@@ -74,7 +74,8 @@ def _fetch_sec(cik, start, cfg, full):
     return rows
 
 
-def sync_sec(conn, cfg, tickers, cmap):
+def sync_sec(conn, cfg, tickers, cmap, diagnostics=None):
+    diagnostics = diagnostics if diagnostics is not None else []
     ecfg = cfg["events"]
     if not ecfg.get("sec_enabled", True) or not cmap:
         return 0
@@ -93,6 +94,7 @@ def sync_sec(conn, cfg, tickers, cmap):
             rows = _fetch_sec(cik, start, cfg, full)
         except Exception as e:
             print(f"  SEC fetch failed for {t}: {e}")
+            diagnostics.append(f"SEC filing download failed for {t}: {type(e).__name__}: {e}")
             time.sleep(1)
             continue
         for r in rows:
@@ -175,74 +177,59 @@ def load_events(conn):
     return df
 
 
-def load_social(conn):
-    df = pd.read_sql_query("SELECT run_date AS date, ticker, mentions, sentiment FROM social", conn)
-    df["date"] = pd.to_datetime(df["date"])
-    return df
-
-
 # ---------------- Model features from events ----------------
-def build_event_features(ev, idx, tickers, social=None):
-    """Per (day, stock) features from events. Events map to the first trading day on/after
-    their date, so a feature never contains information from the future."""
-    T, cols = len(idx), {t: i for i, t in enumerate(tickers)}
+def build_event_features(ev, idx, tickers):
+    """Create dated daily features from SEC and news events."""
+    total_days, columns = len(idx), {ticker: i for i, ticker in enumerate(tickers)}
 
-    def arr(sub, weights=None):
-        a = np.zeros((T, len(tickers)))
+    def array(sub, weights=None):
+        output = np.zeros((total_days, len(tickers)))
         if sub is None or len(sub) == 0:
-            return a
-        pos = idx.searchsorted(pd.DatetimeIndex(sub["date"]), side="left")
-        cj = sub["ticker"].map(cols).to_numpy(dtype=float)
-        ok = (pos < T) & ~np.isnan(cj)
-        w = np.ones(len(sub)) if weights is None else np.asarray(weights, dtype=float)
-        np.add.at(a, (pos[ok], cj[ok].astype(int)), w[ok])
-        return a
+            return output
+        positions = idx.searchsorted(pd.DatetimeIndex(sub["date"]), side="left")
+        ticker_positions = sub["ticker"].map(columns).to_numpy(dtype=float)
+        valid = (positions < total_days) & ~np.isnan(ticker_positions)
+        values = np.ones(len(sub)) if weights is None else np.asarray(weights, dtype=float)
+        np.add.at(output, (positions[valid], ticker_positions[valid].astype(int)), values[valid])
+        return output
 
-    def roll(a, win):
-        return pd.DataFrame(a, index=idx, columns=tickers).rolling(win, min_periods=1).sum()
+    def rolling(values, window):
+        return pd.DataFrame(values, index=idx, columns=tickers).rolling(window, min_periods=1).sum()
 
-    def mask_before(df, start):
-        df = df.copy()
+    def mask_before(frame, start):
+        frame = frame.copy()
         if start is None:
-            df[:] = np.nan
+            frame[:] = np.nan
         else:
-            df.loc[df.index < start] = np.nan
-        return df
+            frame.loc[frame.index < start] = np.nan
+        return frame
 
     sec = ev[ev["source"] == "sec"]
     news = ev[(ev["source"] == "news") & (ev["relevant"] == 1)]
-    F = {}
-    F["sec_any_3d"] = roll(arr(sec[sec["kind"] != "periodic_report"]), 3)
-    F["sec_earnings_5d"] = roll(arr(sec[sec["kind"] == "earnings_release"]), 5)
-    F["sec_neg_10d"] = roll(arr(sec[sec["kind"].isin(NEG_SEC)]), 10)
-    F["sec_offering_20d"] = roll(arr(sec[sec["kind"] == "offering"]), 20)
-    F["sec_activist_30d"] = roll(arr(sec[sec["kind"] == "activist_13d"]), 30)
-    F["sec_exec_change_10d"] = roll(arr(sec[sec["kind"] == "exec_change"]), 10)
-    E = arr(sec[sec["kind"] == "earnings_release"])
-    last = pd.DataFrame(np.where(E > 0, np.arange(T)[:, None], np.nan)).ffill().to_numpy()
-    F["days_since_earnings"] = pd.DataFrame(np.clip(np.arange(T)[:, None] - last, 0, 120), index=idx, columns=tickers)
+    features = {
+        "sec_any_3d": rolling(array(sec[sec["kind"] != "periodic_report"]), 3),
+        "sec_earnings_5d": rolling(array(sec[sec["kind"] == "earnings_release"]), 5),
+        "sec_neg_10d": rolling(array(sec[sec["kind"].isin(NEG_SEC)]), 10),
+        "sec_offering_20d": rolling(array(sec[sec["kind"] == "offering"]), 20),
+        "sec_activist_30d": rolling(array(sec[sec["kind"] == "activist_13d"]), 30),
+        "sec_exec_change_10d": rolling(array(sec[sec["kind"] == "exec_change"]), 10),
+    }
+    earnings = array(sec[sec["kind"] == "earnings_release"])
+    last_earnings = pd.DataFrame(np.where(earnings > 0, np.arange(total_days)[:, None], np.nan)).ffill().to_numpy()
+    features["days_since_earnings"] = pd.DataFrame(
+        np.clip(np.arange(total_days)[:, None] - last_earnings, 0, 120), index=idx, columns=tickers
+    )
 
-    nstart = news["date"].min() if len(news) else None
+    news_start = news["date"].min() if len(news) else None
     tone = news["tone"].fillna(0).to_numpy()
-    n3, n7 = roll(arr(news), 3), roll(arr(news), 7)
-    t3, t7 = roll(arr(news, tone), 3), roll(arr(news, tone), 7)
-    neg7 = roll(arr(news[news["tone"] < -0.15]), 7)
-    F["news_n_7d"] = mask_before(n7, nstart)
-    F["news_tone_3d"] = mask_before((t3 / n3.replace(0, np.nan)), nstart)
-    F["news_tone_7d"] = mask_before((t7 / n7.replace(0, np.nan)), nstart)
-    F["news_neg_share_7d"] = mask_before((neg7 / n7.replace(0, np.nan)), nstart)
-    F["news_downgrade_5d"] = mask_before(roll(arr(news[news["kind"] == "downgrade"]), 5), nstart)
-    F["news_upgrade_5d"] = mask_before(roll(arr(news[news["kind"] == "upgrade"]), 5), nstart)
-    F["news_legal_5d"] = mask_before(roll(arr(news[news["kind"] == "legal_regulatory"]), 5), nstart)
-
-    sstart = social["date"].min() if social is not None and len(social) else None
-    if sstart is not None:
-        m = social["mentions"].fillna(0).to_numpy()
-        s = (social["sentiment"].fillna(0) * social["mentions"].fillna(0)).to_numpy()
-        m3, s3 = roll(arr(social, m), 3), roll(arr(social, s), 3)
-        F["social_mentions_3d"] = mask_before(m3, sstart)
-        F["social_tone_3d"] = mask_before(s3 / m3.replace(0, np.nan), sstart)
-    else:
-        F["social_mentions_3d"] = mask_before(roll(arr(None), 3), None)
-        F["social_tone_3d"] = mask_before(roll(arr(None), 3), None)
-    return F
+    count_3, count_7 = rolling(array(news), 3), rolling(array(news), 7)
+    tone_3, tone_7 = rolling(array(news, tone), 3), rolling(array(news, tone), 7)
+    negative_7 = rolling(array(news[news["tone"] < -0.15]), 7)
+    features["news_n_7d"] = mask_before(count_7, news_start)
+    features["news_tone_3d"] = mask_before(tone_3 / count_3.replace(0, np.nan), news_start)
+    features["news_tone_7d"] = mask_before(tone_7 / count_7.replace(0, np.nan), news_start)
+    features["news_neg_share_7d"] = mask_before(negative_7 / count_7.replace(0, np.nan), news_start)
+    features["news_downgrade_5d"] = mask_before(rolling(array(news[news["kind"] == "downgrade"]), 5), news_start)
+    features["news_upgrade_5d"] = mask_before(rolling(array(news[news["kind"] == "upgrade"]), 5), news_start)
+    features["news_legal_5d"] = mask_before(rolling(array(news[news["kind"] == "legal_regulatory"]), 5), news_start)
+    return features

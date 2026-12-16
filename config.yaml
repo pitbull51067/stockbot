@@ -1,14 +1,12 @@
-# ---- Stock bot settings. Edit freely. ----
-horizon_days: 5          # "this week" = 5 trading days
-long_horizon_days: 20    # the "longer view" shown for each pick
-history_years: 3
+# Stockbot settings. The main forecast is a 20-trading-day relative-performance rank.
+horizon_days: 20
+long_horizon_days: 60
+history_years: 5
 
 universe:
   include_sp500: true
-  # Extras you chose. Bad tickers are skipped safely. ANT/AES/TECH/VYLR returned no data on Yahoo.
-  # Search a company on finance.yahoo.com to find its real ticker, then add it here.
   extras: [IBIT, SOFI, IREN]
-  screener:                 # finds lesser-known, frequently traded stocks, then FREEZES the list
+  screener:
     enabled: true
     pools: [sp400, sp600]
     pick_count: 60
@@ -17,25 +15,30 @@ universe:
     refresh_days: 90
   fallback_tickers: [AAPL, MSFT, NVDA, AMZN, GOOGL, META, TSLA, JPM, XOM, UNH]
 
+prices:
+  min_latest_price_coverage: 0.90
+
 picks:
   max_picks: 5
-  min_prob_beat: 0.53         # calibrated chance the stock beats the market this week
-  min_expected_excess: 0.004  # at least +0.4% better than the market
-  max_downside_q10: -0.08     # skip if a "bad week" (10th percentile) is worse than -8%
-  shortlist_size: 40
-  news_block_threshold: -0.25 # clearly negative recent news downgrades Invest -> Watch
-  pattern_block: 0.02         # a validated pattern implying <= -2% vs market downgrades Invest -> Watch
-  log_top_n: 50
+  min_rank_percentile: 0.90
+  watch_rank_percentile: 0.80
+  min_prob_beat: 0.53
+  max_downside_q10: -0.12
+  shortlist_size: 60
+  news_block_threshold: -0.25
+  pattern_block: 0.02
+  log_top_n: 100
 
 model:
-  max_train_rows: 400000
-  calibration_days: 150       # recent days held out to measure (and shrink) overconfidence
-  recalibrate_min_resolved: 20
-  backtest_weeks: 12
+  max_train_rows: 500000
+  calibration_days: 180
+  min_train_rows: 5000
+  min_train_days: 300
+  backtest_years: 3
+  backtest_fold_months: 6
 
 events:
   sec_enabled: true
-  # SEC REQUIRES a contact in the User-Agent. Put YOUR email here (it is only sent to sec.gov).
   sec_user_agent: "stockbot-personal-project your-email@example.com"
   sec_history_years: 3
   news_enabled: true
@@ -44,17 +47,19 @@ events:
   news_sleep_seconds: 0.2
 
 patterns:
-  horizons: [1, 5, 20, 60]    # short AND long-term reactions
-  min_events: 20              # distinct (stock, week) cases needed before trusting a pattern
-  min_abs_t: 2.5              # statistical strength required
-  shrink_k: 30                # pulls small-sample patterns toward zero
-  recent_days: 5              # an event counts as "fresh" for this many calendar days
-  min_effect: 0.01            # ignore patterns smaller than 1% vs market
+  horizons: [20, 60]
+  min_events: 20
+  min_abs_t: 2.5
+  shrink_k: 30
+  recent_days: 5
+  min_effect: 0.01
 
-social:
-  subreddits: [wallstreetbets, stocks, investing, StockMarket]
-  posts_per_feed: 100
+portfolio:
+  initial_cash: 1000.0
+  max_positions: 5
+  transaction_cost_rate: 0.001
 
 paths:
   db: data/stockbot.db
   universe: data/universe.json
+  sp500_membership: data/sp500_membership.csv

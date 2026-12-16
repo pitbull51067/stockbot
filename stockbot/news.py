@@ -1,75 +1,87 @@
-"""Free headlines: Yahoo Finance RSS (no key) + Finnhub free tier (optional key)."""
+"""Free headlines: Yahoo Finance RSS (no key) and optional Finnhub."""
 import datetime as dt
 import hashlib
 import time
 
-import feedparser
 import requests
 
 from . import sentiment
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (stockbot personal project)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (stockbot personal research project)"}
 
 
 def _yahoo(ticker):
+    import feedparser
+
     url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={ticker}&region=US&lang=en-US"
-    r = requests.get(url, headers=HEADERS, timeout=15)
-    r.raise_for_status()
+    response = requests.get(url, headers=HEADERS, timeout=15)
+    response.raise_for_status()
     items = []
-    for e in feedparser.parse(r.content).entries:
-        d = dt.date(*e.published_parsed[:3]) if getattr(e, "published_parsed", None) else dt.date.today()
-        items.append({"headline": e.get("title", ""), "published": d, "source": "Yahoo"})
+    for entry in feedparser.parse(response.content).entries:
+        published = dt.date(*entry.published_parsed[:3]) if getattr(entry, "published_parsed", None) else dt.date.today()
+        items.append({"headline": entry.get("title", ""), "published": published, "source": "Yahoo"})
     return items
 
 
 def _finnhub(ticker, key, start, end):
-    r = requests.get("https://finnhub.io/api/v1/company-news",
-                     params={"symbol": ticker, "from": start.isoformat(), "to": end.isoformat(), "token": key},
-                     timeout=20)
-    r.raise_for_status()
-    return [{"headline": x.get("headline", ""),
-             "published": dt.date.fromtimestamp(x.get("datetime", time.time())),
-             "source": x.get("source", "Finnhub")} for x in r.json()]
+    response = requests.get(
+        "https://finnhub.io/api/v1/company-news",
+        params={"symbol": ticker, "from": start.isoformat(), "to": end.isoformat(), "token": key},
+        timeout=20,
+    )
+    response.raise_for_status()
+    return [{"headline": item.get("headline", ""),
+             "published": dt.date.fromtimestamp(item.get("datetime", time.time())),
+             "source": item.get("source", "Finnhub")} for item in response.json()]
 
 
-def collect(tickers, cfg, use_finnhub=False, per_ticker_cb=None):
-    """Returns {ticker: [items]} with VADER tone on each. Yahoo for everyone;
-    Finnhub too when use_finnhub=True and a key is set."""
-    ecfg = cfg["events"]
+def collect(tickers, cfg, use_finnhub=False, per_ticker_cb=None, diagnostics=None):
+    """Fetch headlines and record individual source failures for the Discord report."""
+    diagnostics = diagnostics if diagnostics is not None else []
+    event_cfg = cfg["events"]
     key = cfg["secrets"].get("FINNHUB_API_KEY", "") if use_finnhub else ""
     today = dt.date.today()
-    cutoff = today - dt.timedelta(days=ecfg["news_lookback_days"])
-    out = {}
-    for i, t in enumerate(tickers):
+    cutoff = today - dt.timedelta(days=event_cfg["news_lookback_days"])
+    output = {}
+    yahoo_failures, finnhub_failures = [], []
+    for index, ticker in enumerate(tickers):
         items = []
         try:
-            items += _yahoo(t)
-        except Exception as e:
-            if i < 3:
-                print(f"  yahoo news failed for {t}: {e}")
+            items.extend(_yahoo(ticker))
+        except Exception as exc:
+            yahoo_failures.append((ticker, f"{type(exc).__name__}: {exc}"))
         if key:
             try:
-                items += _finnhub(t, key, cutoff, today)
-                time.sleep(1.1)  # free tier: 60 calls/min
-            except Exception as e:
-                print(f"  finnhub failed for {t}: {e}")
+                items.extend(_finnhub(ticker, key, cutoff, today))
+                time.sleep(1.1)
+            except Exception as exc:
+                finnhub_failures.append((ticker, f"{type(exc).__name__}: {exc}"))
         seen, clean = set(), []
-        for it in items:
-            h = it["headline"].strip()
-            if not h or h.lower() in seen or it["published"] < cutoff:
+        for item in items:
+            headline = item["headline"].strip()
+            if not headline or headline.lower() in seen or item["published"] < cutoff:
                 continue
-            seen.add(h.lower())
-            it["headline"] = h
-            it["sentiment"] = sentiment.score(h)
-            clean.append(it)
-        clean.sort(key=lambda x: x["published"], reverse=True)
-        out[t] = clean[: ecfg["news_per_ticker_max"]]
+            seen.add(headline.lower())
+            item["headline"] = headline
+            item["sentiment"] = sentiment.score(headline)
+            clean.append(item)
+        clean.sort(key=lambda item: item["published"], reverse=True)
+        output[ticker] = clean[:event_cfg["news_per_ticker_max"]]
         if per_ticker_cb:
-            per_ticker_cb(t, out[t])
-        if (i + 1) % 100 == 0:
-            print(f"  news: {i + 1}/{len(tickers)} stocks")
-        time.sleep(ecfg.get("news_sleep_seconds", 0.2))
-    return out
+            per_ticker_cb(ticker, output[ticker])
+        if (index + 1) % 100 == 0:
+            print(f"  news: {index + 1}/{len(tickers)} stocks")
+        time.sleep(event_cfg.get("news_sleep_seconds", 0.2))
+
+    if yahoo_failures:
+        sample = ", ".join(t for t, _ in yahoo_failures[:10])
+        diagnostics.append(f"Yahoo headlines failed for {len(yahoo_failures)}/{len(tickers)} tickers; examples: {sample}.")
+    if finnhub_failures:
+        sample = ", ".join(t for t, _ in finnhub_failures[:10])
+        diagnostics.append(f"Finnhub headlines failed for {len(finnhub_failures)}/{len(tickers)} tickers; examples: {sample}.")
+    if yahoo_failures and len(yahoo_failures) == len(tickers):
+        diagnostics.append("Yahoo returned no headlines for any requested ticker; news features are missing this run.")
+    return output
 
 
 def headline_id(ticker, item):
