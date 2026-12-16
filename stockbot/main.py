@@ -117,7 +117,8 @@ def run(cfg, force_weekly=False, post=True):
     weekly = force_weekly or dt.datetime.now(dt.timezone.utc).weekday() == 0
     wk = dt.date.today().isocalendar()
     week_key = f"{wk[0]}-W{wk[1]:02d}"
-    already = db.get_meta(conn, "last_weekly") == week_key
+    # --weekly (the "Post the weekly report now" box) always re-sends; the automatic Monday run sends once per week
+    already = (db.get_meta(conn, "last_weekly") == week_key) and not force_weekly
     pick_set = {t for t, _ in picks} if (weekly and not already) else set()
     to_log = list(dict.fromkeys(preds.head(pcfg["log_top_n"]).index.tolist() + shortlist))
     rows = [{"ticker": t, "horizon": horizon, "entry_price": preds.loc[t, "entry_price"],
@@ -149,8 +150,10 @@ def run(cfg, force_weekly=False, post=True):
             discoveries=patterns.top_discoveries(table), mkt_drift=spy_drift, event_counts=counts,
             universe_counts={k: len(uni[k]) for k in ("all", "sp500", "screened", "extras")})
         if post:
-            discord.post(cfg["secrets"]["DISCORD_WEBHOOK_URL"], msg)
-            db.set_meta(conn, "last_weekly", week_key)
+            if discord.post(cfg["secrets"]["DISCORD_WEBHOOK_URL"], msg):
+                db.set_meta(conn, "last_weekly", week_key)   # only remember it if Discord really got it
+            else:
+                print("The report was NOT sent to Discord (no webhook reached the bot). It is printed above.")
         else:
             print("\n" + msg)
     else:
