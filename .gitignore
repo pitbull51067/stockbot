@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+*.bat
+run_log.txt
+*.bak
